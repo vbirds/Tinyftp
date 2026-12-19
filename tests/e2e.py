@@ -40,6 +40,7 @@ class Server:
                 "max_per_ip": 5, "idle_session_timeout": 30, "local_umask": "022",
                 "upload_max_rate": 0, "download_max_rate": 0}
         base.update(conf)
+        base = {k: v for k, v in base.items() if v is not None}   # None => leave the option out
         self.conf = os.path.join(self.dir, "tinyftpd.conf")
         with open(self.conf, "w") as f:
             for k, v in base.items():
@@ -709,6 +710,52 @@ class TestShutdown(unittest.TestCase):
         self.assertEqual(c.code("NOOP"), 200)        # established sessions are not killed
         c.close()
         srv.stop()
+
+
+class TestIssueNoListenAddress(Base):
+    """GitHub issue #5: segfault at startup when listen_address is not configured (also broke PASV)."""
+    conf = {"listen_address": None}
+
+    def test_default_config_works(self):
+        for passive in (True, False):
+            f = ftp_login(self.srv, passive)
+            f.storbinary("STOR noaddr.txt", io.BytesIO(b"ok"))
+            buf = io.BytesIO()
+            f.retrbinary("RETR noaddr.txt", buf.write)
+            self.assertEqual(buf.getvalue(), b"ok")
+            f.quit()
+
+
+class TestIssueLongPaths(Base):
+    """GitHub issue #4 (stack overflow in MKD with a long absolute path) and #3 (names with spaces)."""
+
+    def test_mkd_with_long_absolute_path(self):
+        c = Raw(self.srv)
+        c.login()
+        for _ in range(5):                       # nest deeper than the old 200 byte buffers
+            self.assertEqual(c.code("MKD " + "a" * 100), 257)
+            self.assertEqual(c.code("CWD " + "a" * 100), 250)
+        r = c.cmd("MKD " + "b" * 100)            # reply path is now well over 412 bytes
+        self.assertTrue(r.startswith("257 \"/"), r[:20])
+        self.assertTrue(len(r) > 600 and r.endswith('created'), len(r))
+        self.assertEqual(c.code("RMD " + "b" * 100), 250)
+        r = c.cmd("MKD /" + "c" * 250)           # long absolute argument
+        self.assertTrue(r[:3] in ("257", "550"), r[:20])
+        self.assertEqual(c.code("NOOP"), 200)
+        c.close()
+
+    def test_directories_with_spaces(self):
+        f = ftp_login(self.srv)
+        f.mkd("my dir")
+        f.cwd("my dir")
+        f.storbinary("STOR a b c.txt", io.BytesIO(b"x"))
+        self.assertEqual(f.nlst(), ["a b c.txt"])
+        f.cwd("..")
+        self.assertIn("my dir", f.nlst())
+        f.rename("my dir/a b c.txt", "my dir/d e.txt")
+        f.delete("my dir/d e.txt")
+        f.rmd("my dir")
+        f.quit()
 
 
 class TestChroot(Base):
