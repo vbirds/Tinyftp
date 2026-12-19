@@ -312,10 +312,11 @@ void handle_child(session_t *sess)
 	}
 }
 
-static void ftp_send_line(session_t *sess, const char *fmt, int status, const char *text)
+/* 发送 "NNN<sep>text\r\n"：sep 为 ' ' 表示最后一行，'-' 表示多行应答的非末行 */
+static void ftp_send_line(session_t *sess, int status, char sep, const char *text)
 {
 	char buf[MAX_ARG + 64];
-	int len = snprintf(buf, sizeof(buf), fmt, status, text);
+	int len = snprintf(buf, sizeof(buf), "%d%c%s\r\n", status, sep, text);
 	if (len >= (int)sizeof(buf))
 	{
 		len = sizeof(buf) - 1;
@@ -328,12 +329,12 @@ static void ftp_send_line(session_t *sess, const char *fmt, int status, const ch
 
 void ftp_relply(session_t *sess, int status, const char *text)
 {
-	ftp_send_line(sess, "%d %s\r\n", status, text);
+	ftp_send_line(sess, status, ' ', text);
 }
 
 static void ftp_lrelply(session_t *sess, int status, const char *text)
 {
-	ftp_send_line(sess, "%d-%s\r\n", status, text);
+	ftp_send_line(sess, status, '-', text);
 }
 
 static void ftp_frelply(session_t *sess, const char *text)

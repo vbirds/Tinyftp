@@ -22,9 +22,12 @@ _next_port = [2100]
 
 
 def setup_account():
-    if subprocess.call(["id", USER], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) != 0:
+    """Create the test account; returns True if it did not exist before."""
+    created = subprocess.call(["id", USER], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) != 0
+    if created:
         subprocess.check_call(["useradd", "-m", "-s", "/bin/bash", USER])
     subprocess.check_call("echo '%s:%s' | chpasswd" % (USER, PASSWD), shell=True)
+    return created
 
 
 class Server:
@@ -628,10 +631,24 @@ class TestLimits(Base):
             time.sleep(0.5)
 
 
+def in_disposable_environment():
+    return (os.path.exists("/.dockerenv") or os.environ.get("CI") == "true"
+            or os.environ.get("TINYFTP_E2E_ALLOW") == "1")
+
+
 if __name__ == "__main__":
     BIN = os.path.abspath(sys.argv[1])
     del sys.argv[1]
     if os.geteuid() != 0:
         sys.exit("must run as root")
-    setup_account()
-    unittest.main(verbosity=2)
+    if not in_disposable_environment():
+        sys.exit("these tests create system users and change the root password: run them in a "
+                 "container (tests/run.sh) or a CI VM, or set TINYFTP_E2E_ALLOW=1 to override")
+    created = setup_account()
+    ok = False
+    try:
+        ok = unittest.main(verbosity=2, exit=False).result.wasSuccessful()
+    finally:
+        if created:
+            subprocess.call(["userdel", "-r", USER], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    sys.exit(0 if ok else 1)
