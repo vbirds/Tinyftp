@@ -1,7 +1,7 @@
 #include "hash.h"
-#include "common.h"
-#include "assert.h"
-
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 typedef struct hash_node
 {
@@ -13,13 +13,13 @@ typedef struct hash_node
 
 struct hash
 {
-	unsigned int buckets;  //Í°µÄ¸öÊý
-	hashfunc_t hash_func;  //¹þÏ£º¯Êý
-	hash_node_t **nodes;   //¹þÏ£Á´±í
+	unsigned int buckets;  /* æ¡¶çš„ä¸ªæ•° */
+	hashfunc_t hash_func;  /* å“ˆå¸Œå‡½æ•° */
+	hash_node_t **nodes;   /* å“ˆå¸Œæ¡¶æ•°ç»„ */
 };
 
-//µÃµ½Í°ºÅ
-hash_node_t** hash_get_bucket(hash_t *hash, void *key)
+/* å¾—åˆ°æ¡¶ */
+static hash_node_t **hash_get_bucket(hash_t *hash, void *key)
 {
 	unsigned int bucket = hash->hash_func(hash->buckets, key);
 	if (bucket >= hash->buckets)
@@ -27,86 +27,88 @@ hash_node_t** hash_get_bucket(hash_t *hash, void *key)
 		fprintf(stderr, "bad bucket lookup\n");
 		exit(EXIT_FAILURE);
 	}
-	
+
 	return &(hash->nodes[bucket]);
 }
-hash_node_t* hash_get_node_by_key(hash_t *hash, void *key, unsigned int key_size)
+
+static hash_node_t *hash_get_node_by_key(hash_t *hash, void *key, unsigned int key_size)
 {
-	hash_node_t **bucket = hash_get_bucket(hash, key);
-	hash_node_t *node = *bucket;
-	if (node == NULL)
-	{
-		return NULL;
-	}
-	
+	hash_node_t *node = *hash_get_bucket(hash, key);
+
 	while (node != NULL && memcmp(node->key, key, key_size) != 0)
 	{
 		node = node->next;
 	}
-	
+
 	return node;
 }
 
-hash_t* hash_alloc(unsigned int buckets, hashfunc_t hash_func)
+hash_t *hash_alloc(unsigned int buckets, hashfunc_t hash_func)
 {
-	hash_t *hash = (hash_t*)malloc(sizeof(hash));
-	assert(hash != NULL);
-	
+	hash_t *hash = (hash_t *)malloc(sizeof(*hash));
+	if (hash == NULL)
+	{
+		return NULL;
+	}
+
 	hash->buckets = buckets;
 	hash->hash_func = hash_func;
-	
-	int size = buckets * sizeof(hash_node_t*);
-	hash->nodes = (hash_node_t **)malloc(size);
-	assert(hash->nodes != NULL);
-	memset(hash->nodes, 0, size);
-	
+	hash->nodes = (hash_node_t **)calloc(buckets, sizeof(hash_node_t *));
+	if (hash->nodes == NULL)
+	{
+		free(hash);
+		return NULL;
+	}
+
 	return hash;
 }
 
-void* hash_lookup_entry(hash_t *hash, void* key, unsigned int key_size)
+void *hash_lookup_entry(hash_t *hash, void *key, unsigned int key_size)
 {
 	hash_node_t *node = hash_get_node_by_key(hash, key, key_size);
 	if (node == NULL)
 	{
 		return NULL;
 	}
-	
+
 	return node->value;
 }
 
-void hash_add_entry(hash_t *hash, void* key, unsigned int key_size,
-	void  *value, unsigned int value_size)
+void hash_add_entry(hash_t *hash, void *key, unsigned int key_size,
+	void *value, unsigned int value_size)
 {
 	if (hash_lookup_entry(hash, key, key_size))
 	{
 		fprintf(stderr, "duplicate hash key\n");
 		return;
 	}
-	
-	hash_node_t *node = (hash_node_t*)malloc(sizeof(hash_node_t));
-	node->prev = NULL;
-	node->next = NULL;
-	
-	node->key = malloc(key_size);
-	memcpy(node->key, key, key_size);
-	
-	node->value = malloc(value_size);
-	memcpy(node->value, value, value_size);
-	
-	
-	hash_node_t **bucket = hash_get_bucket(hash, key);
-	if (*bucket == NULL)
+
+	hash_node_t *node = (hash_node_t *)malloc(sizeof(hash_node_t));
+	if (node == NULL)
 	{
-		*bucket = node;
+		return;
 	}
-	else
-	{	
-		//Í·²å·¨ ½«½Úµã²åÈëµ½Á´±íÍ·²¿
-		node->next = *bucket;
+	node->key = malloc(key_size);
+	node->value = malloc(value_size);
+	if (node->key == NULL || node->value == NULL)
+	{
+		free(node->key);
+		free(node->value);
+		free(node);
+		return;
+	}
+	memcpy(node->key, key, key_size);
+	memcpy(node->value, value, value_size);
+	node->prev = NULL;
+
+	/* å¤´æ’æ³•ï¼šæŠŠæ–°èŠ‚ç‚¹æ’å…¥åˆ°é“¾è¡¨å¤´éƒ¨ */
+	hash_node_t **bucket = hash_get_bucket(hash, key);
+	node->next = *bucket;
+	if (*bucket != NULL)
+	{
 		(*bucket)->prev = node;
-		*bucket = node;	
 	}
-	
+	*bucket = node;
 }
 
 void hash_free_entry(hash_t *hash, void *key, unsigned int key_size)
@@ -116,36 +118,22 @@ void hash_free_entry(hash_t *hash, void *key, unsigned int key_size)
 	{
 		return;
 	}
-	
+
+	/* å…ˆæŠŠèŠ‚ç‚¹ä»Žé“¾è¡¨æ‘˜ä¸‹ï¼Œå†é‡Šæ”¾å†…å­˜ */
+	if (node->prev != NULL)
+	{
+		node->prev->next = node->next;
+	}
+	else
+	{
+		*hash_get_bucket(hash, key) = node->next;
+	}
+	if (node->next != NULL)
+	{
+		node->next->prev = node->prev;
+	}
+
 	free(node->key);
 	free(node->value);
-	
-	//ÅÐ¶ÏÊÇ·ñÍ·½Úµã
-	if (node->prev == NULL)
-	{
-		hash_node_t **head = hash_get_bucket(hash, key);
-		*head = node->next;	
-		free(node);
-		return;
-	}
-	//ÅÐ¶ÏÊÇ·ñÎ²½Úµã
-	if (node->next == NULL)
-	{
-		node->prev->next = NULL;
-		free(node);
-		return;
-	}
-	//ÖÐ¼ä½Úµã
-	node->prev->next = node->next;
-	node->next->prev = node->prev;
 	free(node);
-	
-	return;
 }
-
-
-
-
-
-
-

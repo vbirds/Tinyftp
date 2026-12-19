@@ -3,6 +3,13 @@ cmake_minimum_required(VERSION 2.6)
 project(ftp)
 
 set(TARGET tinyftp)
+add_compile_options(-Wall -Wextra -Wno-unused-parameter)
+
+option(SANITIZE "Build with AddressSanitizer + UndefinedBehaviorSanitizer" OFF)
+if(SANITIZE)
+  add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer -g)
+  add_link_options(-fsanitize=address,undefined)
+endif()
 set(CMAKE_C_COMPILER  "gcc")
 
 aux_source_directory(./src DIRSRCS)

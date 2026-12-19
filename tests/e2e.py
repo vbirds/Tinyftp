@@ -64,6 +64,10 @@ class Server:
             except subprocess.TimeoutExpired:
                 self.proc.kill()
         self.log.close()
+        with open(os.path.join(self.dir, "log")) as f:
+            text = f.read()
+        if "Sanitizer" in text or "runtime error" in text:
+            sys.stderr.write("\n===== server log (%s) =====\n%s\n" % (self.dir, text[-6000:]))
         shutil.rmtree(self.dir, ignore_errors=True)
 
 
@@ -145,10 +149,12 @@ class TestAuth(Base):
         self.assertEqual(c.code("PASS whatever"), 503)
         c.close()
 
-    def test_root_denied(self):
+    def test_root_denied_even_with_correct_password(self):
+        subprocess.check_call("echo 'root:R00t-test-pw' | chpasswd", shell=True)
         c = Raw(self.srv)
         self.assertEqual(c.code("USER root"), 331)
-        self.assertEqual(c.code("PASS anything"), 530)
+        self.assertEqual(c.code("PASS R00t-test-pw"), 530)
+        self.assertEqual(c.code("PWD"), 530)
         c.close()
 
     def test_unknown_user_looks_like_known_user(self):
@@ -184,7 +190,7 @@ class TestAuth(Base):
                 st = open("/proc/%s/status" % pid).read()
             except OSError:
                 continue
-            if "Name:\ttinyftpd" not in st:
+            if "Name:\ttinyftp" not in st:
                 continue
             ids = [l for l in st.splitlines() if l.startswith("Uid:")][0].split()[1:]
             if ids == [str(uid)] * 4:

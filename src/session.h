@@ -6,8 +6,10 @@
 typedef struct session
 {
 	//控制连接
-	uid_t uid;	
+	uid_t uid;
 	int  ctrl_fd;
+	struct in_addr peer_addr;     /* 控制连接对端地址（用于校验 PORT） */
+	struct in_addr local_addr;    /* 控制连接本端地址（用于 PASV 应答） */
 	char cmdline[MAX_COMMAND_LINE];
 	char cmd[MAX_COMMAND];
 	char arg[MAX_ARG];
@@ -34,6 +36,11 @@ typedef struct session
 	char *rnfr_name;
 	int abor_received;
 	
+	//登录状态
+	int has_user;                 /* 已收到 USER */
+	int logged_in;                /* 已通过 PASS 认证 */
+	unsigned int login_failures;  /* 连续登录失败次数 */
+
 	//连接数限制
 	unsigned int num_clients;
 	unsigned int num_this_ip;

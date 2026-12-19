@@ -3,6 +3,8 @@
 #include "session.h"
 #include "pwd.h"
 #include "privsock.h"
+#include "ftpproto.h"
+#include "privparent.h"
 
 
 void begin_session(session_t *sess)

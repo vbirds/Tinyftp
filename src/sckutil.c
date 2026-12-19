@@ -52,7 +52,14 @@ int tcp_client(const char *address, unsigned short port)
 		memset(&localaddr, 0, sizeof(localaddr));
 		localaddr.sin_family = AF_INET;
 		localaddr.sin_port = htons(port);
-		inet_pton(AF_INET, address, &localaddr.sin_addr);		
+		if (address == NULL)
+		{
+			localaddr.sin_addr.s_addr = htonl(INADDR_ANY);
+		}
+		else
+		{
+			inet_pton(AF_INET, address, &localaddr.sin_addr);
+		}
 		
 		int on = 1;
 		int ret = setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
@@ -222,9 +229,8 @@ int accept_timeout(int fd, struct sockaddr_in *addr, unsigned int wait_seconds)
 		ret = accept(fd, NULL, NULL);
 	if (ret == -1)
 	{
-		ret = errno;
-		printf("func accept() err:%d \n", ret);
-		return ret;
+		/* 失败统一返回 -1，errno 保持 accept 的错误码，避免与有效 fd 混淆 */
+		return -1;
 	}
 
 	return ret;
@@ -910,4 +916,4 @@ void activate_sigurg(int fd)
 	{
 		ERR_EXIT("fcntl");
 	}
-}
+}

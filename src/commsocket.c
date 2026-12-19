@@ -330,7 +330,11 @@ int sckServer_init(const char *address, int port, int *listenfd)
 	{
 		servaddr.sin_addr.s_addr = htonl(INADDR_ANY);
 	}
-	inet_pton(AF_INET, address, &servaddr.sin_addr);
+	else if (inet_pton(AF_INET, address, &servaddr.sin_addr) != 1)
+	{
+		printf("func inet_pton() invalid address:%s \n", address);
+		return EINVAL;
+	}
 	//servaddr.sin_addr.s_addr = htonl(address);
 	
     //返回一个新的socket描述符
@@ -394,17 +398,16 @@ int sckServer_accept(int listenfd, int *connfd, void *addr, int timeout)
 	ret = accept_timeout(listenfd, p_addr, (unsigned int) timeout);
 	if (ret < 0)
 	{
-		if (ret == -1 && errno == ETIMEDOUT)
+		int err = errno;
+		if (err == ETIMEDOUT)
 		{
-			ret = Sck_ErrTimeOut;
-			printf("func accept_timeout() timeout err:%d \n", ret);
-			return ret;
-		} else
-		{
-			ret = errno;
-			printf("func accept_timeout() err:%d \n", ret);
-			return ret;
+			return Sck_ErrTimeOut;
 		}
+		if (err != EINTR)
+		{
+			printf("func accept_timeout() err:%d \n", err);
+		}
+		return err;
 	}
 
 	*connfd = ret;

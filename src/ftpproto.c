@@ -3,6 +3,10 @@
 #include <sys/types.h>
 #include <shadow.h>
 #include <fcntl.h>
+#include <grp.h>
+#include <limits.h>
+#include <stdarg.h>
+#include <errno.h>
 
 #include "common.h"
 #include "ftpproto.h"
@@ -28,7 +32,7 @@ void ftp_frelply(session_t *sess, const char *text); /*feature relply*/
 int list_common(session_t *sess, int detail); /*列出目录*/
 void upload_common(session_t *sess, int is_apped);
 void limit_rate(session_t *sess, int bytes, int is_upload);
-void file_stat(const char *path, char *buf, struct stat *sbuf);/*文件的信息 权限位 uid gid size等等*/
+void file_stat(const char *path, char *buf, size_t size, struct stat *sbuf);/*文件的信息 权限位 uid gid size等等*/
 
 int get_transfer_fd(session_t *sess);
 int port_active(session_t *sess);
@@ -67,6 +71,8 @@ static void  do_size(session_t *sess);
 static void  do_stat(session_t *sess);
 static void  do_noop(session_t *sess);
 static void  do_help(session_t *sess);
+
+static int cmd_allowed_before_login(const char *cmd);
 
 typedef struct ftpcmd
 {
@@ -241,7 +247,8 @@ void handle_child(session_t *sess)
 		str_trim_crlf(sess->cmdline);
 		//printf("cmdline=[%s]\n", sess->cmdline);
 		//解析TFP命令和参数
-		str_split(sess->cmdline, sess->cmd, sess->arg, ' ');
+		str_split(sess->cmdline, sess->cmd, sizeof(sess->cmd),
+			sess->arg, sizeof(sess->arg), ' ');
 		//printf("cmd=[%s] arg=[%s]\n", sess->cmd, sess->arg);
 		//将命令转换为大写
 		str_upper(sess->cmd);
@@ -252,7 +259,12 @@ void handle_child(session_t *sess)
 		{
 			if (strcmp(ctrl_cmds[i].cmd, sess->cmd) == 0)
 			{
-				if (ctrl_cmds[i].cmd_handler != NULL)
+				if (!sess->logged_in && !cmd_allowed_before_login(sess->cmd))
+				{
+					/* 未认证：除少数命令外一律拒绝（此时进程仍是 root，绝不能执行文件操作） */
+					ftp_relply(sess, FTP_LOGINERR, "Please login with USER and PASS.");
+				}
+				else if (ctrl_cmds[i].cmd_handler != NULL)
 				{
 					ctrl_cmds[i].cmd_handler(sess);	
 				}
@@ -272,25 +284,84 @@ void handle_child(session_t *sess)
 	}
 }
 
+static void ftp_send_line(session_t *sess, const char *fmt, int status, const char *text)
+{
+	char buf[MAX_ARG + 64];
+	int len = snprintf(buf, sizeof(buf), fmt, status, text);
+	if (len >= (int)sizeof(buf))
+	{
+		len = sizeof(buf) - 1;
+	}
+	if (len > 0)
+	{
+		writen(sess->ctrl_fd, buf, len);
+	}
+}
+
 void ftp_relply(session_t *sess, int status, const char *text)
 {
-	char buf[1024] = {0};
-	sprintf(buf, "%d %s\r\n", status, text);
-	writen(sess->ctrl_fd, buf, strlen(buf));
+	ftp_send_line(sess, "%d %s\r\n", status, text);
 }
 
 void ftp_lrelply(session_t *sess, int status, const char *text)
 {
-	char buf[1024] = {0};
-	sprintf(buf, "%d-%s\r\n", status, text);
-	writen(sess->ctrl_fd, buf, strlen(buf));	
+	ftp_send_line(sess, "%d-%s\r\n", status, text);
 }
 
 void ftp_frelply(session_t *sess, const char *text)
 {
-	char buf[1024] = {0};
-	sprintf(buf, " %s\r\n", text);
-	writen(sess->ctrl_fd, buf, strlen(buf));	
+	char buf[MAX_ARG + 64];
+	int len = snprintf(buf, sizeof(buf), " %s\r\n", text);
+	if (len >= (int)sizeof(buf))
+	{
+		len = sizeof(buf) - 1;
+	}
+	if (len > 0)
+	{
+		writen(sess->ctrl_fd, buf, len);
+	}
+}
+
+/* 未登录时允许执行的命令 */
+static int cmd_allowed_before_login(const char *cmd)
+{
+	static const char *allowed[] = { "USER", "PASS", "QUIT", "FEAT", "SYST", "NOOP", "HELP", NULL };
+	for (int i = 0; allowed[i] != NULL; ++i)
+	{
+		if (strcmp(allowed[i], cmd) == 0)
+		{
+			return 1;
+		}
+	}
+	return 0;
+}
+
+/* 把一个目录项格式化成 ls -l 风格的一行（以 \r\n 结尾） */
+static void format_list_line(char *buf, size_t size, const char *name, const struct stat *sbuf)
+{
+	char link_target[PATH_MAX + 1] = {0};
+	const char *perms = statbuf_get_perms((struct stat *)sbuf);
+	const char *datebuf = statbuf_get_date((struct stat *)sbuf);
+
+	/*判读是否连接文件，如果是连接文件添加指向的文件名*/
+	if (S_ISLNK(sbuf->st_mode))
+	{
+		ssize_t n = readlink(name, link_target, sizeof(link_target) - 1);
+		if (n < 0)
+		{
+			n = 0;
+		}
+		link_target[n] = '\0';
+		snprintf(buf, size, "%s %3d %-8d %-8d %-8lu %s %s -> %s\r\n", perms,
+			(int)sbuf->st_nlink, (int)sbuf->st_uid, (int)sbuf->st_gid,
+			(unsigned long)sbuf->st_size, datebuf, name, link_target);
+	}
+	else
+	{
+		snprintf(buf, size, "%s %3d %-8d %-8d %-8lu %s %s\r\n", perms,
+			(int)sbuf->st_nlink, (int)sbuf->st_uid, (int)sbuf->st_gid,
+			(unsigned long)sbuf->st_size, datebuf, name);
+	}
 }
 
 int list_common(session_t *sess, int detail)
@@ -299,16 +370,12 @@ int list_common(session_t *sess, int detail)
 	if (dir == NULL)
 	{
 		return 0;
-		
 	}
 	struct dirent *dt = NULL;
 	struct stat sbuf;
-	
-	
+
 	while ((dt = readdir(dir)) != NULL)
 	{
-		/*lstat(const char *path, struct stat *buf);*/
-		
 		/*权限获取*/
 		if (lstat(dt->d_name, &sbuf) < 0)
 		{
@@ -319,52 +386,21 @@ int list_common(session_t *sess, int detail)
 		{
 			continue;
 		}
-		char buf[1024] = {0};
+		char buf[PATH_MAX * 2 + 256];
 		if (detail)
 		{
-			/*获取权限位信息*/
-			const char *perms =statbuf_get_perms(&sbuf);
-			
-			int off = 0;
-			/*权限位*/
-			off += sprintf(buf, "%s ", perms);
-			/*硬连接数 uid gid*/
-			off += sprintf(buf + off,"%3d %-8d %-8d ", sbuf.st_nlink, sbuf.st_uid, sbuf.st_gid);
-			/*文件大小*/
-			off += sprintf(buf + off, "%-8lu ", (unsigned long)sbuf.st_size);
-			
-			/*时间格式化*/
-			const char *datebuf = statbuf_get_date(&sbuf);
-			
-			off += sprintf(buf + off, "%s ", datebuf);
-			
-			/*格式化添加文件名*/
-			
-			/*判读是否连接文件，如果是连接文件添加指向的文件名*/
-			if (S_ISLNK(sbuf.st_mode))
-			{
-				char real_file_buf[64] = {0};
-				readlink(dt->d_name, real_file_buf, sizeof(real_file_buf));
-				off += sprintf(buf + off, "%s -> %s\r\n", dt->d_name, real_file_buf);
-			}
-			else
-			{
-				off += sprintf(buf + off, "%s\r\n", dt->d_name);
-			}
-			
-		}/*end if*/
+			format_list_line(buf, sizeof(buf), dt->d_name, &sbuf);
+		}
 		else
 		{
-			sprintf(buf, "%s\r\n", dt->d_name);
+			snprintf(buf, sizeof(buf), "%s\r\n", dt->d_name);
 		}
-		//printf("%s", buf);
 		writen(sess->data_fd, buf, strlen(buf));
-			
 	}/*end while*/
-	
+
 	/*关闭目录*/
 	closedir(dir);
-	
+
 	return 0;
 }
 
@@ -569,115 +605,202 @@ void upload_common(session_t *sess, int is_apped)
 	start_cmdio_alarm();
 }
 
-void file_stat(const char *path, char *buf, struct stat *sbuf)
+void file_stat(const char *path, char *buf, size_t size, struct stat *sbuf)
 {
 	if (path == NULL || buf == NULL || sbuf == NULL)
 	{
-		fprintf(stderr, "file_stat buf == NULL || sbuf == NULL");
 		return;
 	}
-	
+	buf[0] = '\0';
 	if (lstat(path, sbuf) < 0)
 	{
 		return;
 	}
-	
-	/*获取权限位信息*/
-	const char *perms =statbuf_get_perms(sbuf);
-	
-	int off = 0;
-	/*权限位*/
-	off += sprintf(buf, "%s ", perms);
-	/*硬连接数 uid gid*/
-	off += sprintf(buf + off,"%3d %-8d %-8d ", sbuf->st_nlink, sbuf->st_uid, sbuf->st_gid);
-	/*文件大小*/
-	off += sprintf(buf + off, "%-8lu ", (unsigned long)sbuf->st_size);
-	
-	/*时间格式化*/
-	const char *datebuf = statbuf_get_date(sbuf);
-	
-	off += sprintf(buf + off, "%s ", datebuf);
-	
-	/*格式化添加文件名*/
-	
-	/*判读是否连接文件，如果是连接文件添加指向的文件名*/
-	if (S_ISLNK(sbuf->st_mode))
+	format_list_line(buf, size, path, sbuf);
+}
+
+/* 用户名是否在拒绝登录列表（deny_file，每行一个用户名，# 开头为注释）里 */
+static int user_in_deny_file(const char *name)
+{
+	if (tunable_deny_file == NULL)
 	{
-		char real_file_buf[64] = {0};
-		readlink(path, real_file_buf, sizeof(real_file_buf));
-		off += sprintf(buf + off, "%s -> %s\r\n", path, real_file_buf);
+		return 0;
 	}
-	else
+	FILE *fp = fopen(tunable_deny_file, "r");
+	if (fp == NULL)
 	{
-		off += sprintf(buf + off, "%s\r\n", path);
+		return 0;
 	}
+	char line[256];
+	int found = 0;
+	while (!found && fgets(line, sizeof(line), fp) != NULL)
+	{
+		str_trim_crlf(line);
+		char *p = line;
+		while (*p == ' ' || *p == '\t')
+		{
+			p++;
+		}
+		if (*p == '#' || *p == '\0')
+		{
+			continue;
+		}
+		found = (strcmp(p, name) == 0);
+	}
+	fclose(fp);
+	return found;
+}
+
+static int shell_is_valid(const char *shell)
+{
+	int ok = 0;
+	char *s;
+	setusershell();
+	while ((s = getusershell()) != NULL)
+	{
+		if (strcmp(s, shell) == 0)
+		{
+			ok = 1;
+			break;
+		}
+	}
+	endusershell();
+	return ok;
+}
+
+/* 是否允许该用户通过 FTP 登录（root 永远不允许） */
+static int user_login_allowed(const struct passwd *pw)
+{
+	if (pw->pw_uid == 0)
+	{
+		return 0;
+	}
+	if (tunable_check_shell && !shell_is_valid(pw->pw_shell))
+	{
+		return 0;
+	}
+	return !user_in_deny_file(pw->pw_name);
+}
+
+/* 登录失败：延迟一下以拖慢暴力破解，次数用尽则断开连接 */
+static void login_failed(session_t *sess)
+{
+	sess->has_user = 0;
+	sess->uid = (uid_t)-1;
+	sleep(1);
+	sess->login_failures++;
+	if (tunable_max_login_attempts > 0 && sess->login_failures >= tunable_max_login_attempts)
+	{
+		ftp_relply(sess, FTP_LOGINERR, "Too many failed login attempts.");
+		exit(EXIT_FAILURE);
+	}
+	ftp_relply(sess, FTP_LOGINERR, "Login incorrect");
 }
 
 static void  do_user(session_t *sess)
 {
 	//USER XXX
-	struct passwd *pw = getpwnam(sess->arg);
-	if (pw == NULL)
+	if (sess->logged_in)
 	{
-		//用户不存在
-		ftp_relply(sess, FTP_LOGINERR, "Login incorrect");
+		ftp_relply(sess, FTP_LOGINERR, "Can't change to another user.");
 		return;
 	}
-	sess->uid = pw->pw_uid;
+	/* 不论用户是否存在都回 331，避免被用来枚举用户名；不存在的用户在 PASS 时失败 */
+	struct passwd *pw = getpwnam(sess->arg);
+	sess->uid = (pw != NULL) ? pw->pw_uid : (uid_t)-1;
+	sess->has_user = 1;
 	ftp_relply(sess, FTP_GIVEPWORD, "Please specify the password");
+}
+
+/* 彻底降权为登录用户：先附加组、再 gid、最后 uid（real/effective/saved 全部切换） */
+static void drop_privileges(const struct passwd *pw)
+{
+	if (tunable_chroot_local_user)
+	{
+		if (chdir(pw->pw_dir) < 0 || chroot(".") < 0)
+		{
+			ERR_EXIT("chroot");
+		}
+	}
+	if (initgroups(pw->pw_name, pw->pw_gid) < 0)
+	{
+		ERR_EXIT("initgroups");
+	}
+	if (setgid(pw->pw_gid) < 0)
+	{
+		ERR_EXIT("setgid");
+	}
+	if (setuid(pw->pw_uid) < 0)
+	{
+		ERR_EXIT("setuid");
+	}
+	/* 确认无法再恢复 root */
+	if (setuid(0) == 0)
+	{
+		fprintf(stderr, "tinyftpd: privilege drop failed\n");
+		exit(EXIT_FAILURE);
+	}
+	if (chdir(tunable_chroot_local_user ? "/" : pw->pw_dir) < 0)
+	{
+		ERR_EXIT("chdir");
+	}
 }
 
 static void  do_pass(session_t *sess)
 {
 	//PASS 123456
-	struct passwd *pw = getpwuid(sess->uid);	
-	if (pw == NULL)
+	if (sess->logged_in)
 	{
-		//用户不存在
-		ftp_relply(sess, FTP_LOGINERR, "Login incorrect");
+		ftp_relply(sess, FTP_LOGINERR, "Already logged in.");
 		return;
 	}
-	
+	if (!sess->has_user)
+	{
+		ftp_relply(sess, FTP_NEEDUSER, "Login with USER first.");
+		return;
+	}
+	/* 一次 USER 只允许一次 PASS 尝试 */
+	sess->has_user = 0;
+
+	struct passwd *pw = (sess->uid == (uid_t)-1) ? NULL : getpwuid(sess->uid);
+	if (pw == NULL || !user_login_allowed(pw))
+	{
+		login_failed(sess);
+		return;
+	}
+
 	struct spwd *sp = getspnam(pw->pw_name);
-	if (sp == NULL)
+	if (sp == NULL || sp->sp_pwdp == NULL || sp->sp_pwdp[0] == '\0'
+		|| sp->sp_pwdp[0] == '!' || sp->sp_pwdp[0] == '*')
 	{
-		ftp_relply(sess, FTP_LOGINERR, "Login incorrect");
-		return;		
+		/* 没有密码记录、空密码或被锁定的账号，一律不允许 */
+		login_failed(sess);
+		return;
 	}
-	
-	// 加密明文
+
+	// 加密明文并验证密码
 	char *encrypted_pass = crypt(sess->arg, sp->sp_pwdp);
-	//验证密码
-	if (strcmp(encrypted_pass, sp->sp_pwdp) != 0)
+	if (encrypted_pass == NULL || strcmp(encrypted_pass, sp->sp_pwdp) != 0)
 	{
-		ftp_relply(sess, FTP_LOGINERR, "Login incorrect");
-		return;			
+		login_failed(sess);
+		return;
 	}
+
+	/* 先降权，再回复 230：降权失败时客户端不会误以为已登录 */
+	drop_privileges(pw);
+	sess->logged_in = 1;
+	sess->uid = getuid();
+
 	/*更改掩码*/
 	umask(tunable_local_umask);
-	
-	// 登入成功
-	ftp_relply(sess, FTP_LOGINOK, "Login successful");
-	
+
 	//接收SIGURG
 	signal(SIGURG, handle_sigurg);
 	/*开启接收SIGURG*/
 	activate_sigurg(sess->ctrl_fd);
-	
-	//将当前进程用户更改为 登入用户
-	if (setegid(pw->pw_gid) < 0)
-	{
-		ERR_EXIT("setegid");
-	}
-	if (seteuid(pw->pw_uid) < 0)
-	{
-		ERR_EXIT("seteuid");
-	}
-	//更改用户目录
-	if ( chdir(pw->pw_dir) < 0 )
-	{
-		ERR_EXIT("chdir");
-	}		
+
+	// 登入成功
+	ftp_relply(sess, FTP_LOGINOK, "Login successful");
 }
 int port_active(session_t *sess)
 {
@@ -872,56 +995,86 @@ static void  do_quit(session_t *sess)
 static void  do_port(session_t *sess)
 {
 	//PORT 192,168,150,13,123,233  //最后两个 一个是高八位 一个是低八位
+	if (!tunable_port_enable)
+	{
+		ftp_relply(sess, FTP_COMMANDNOTIMPL, "PORT command is disabled.");
+		return;
+	}
+
 	unsigned int v[6];
-	sscanf(sess->arg, "%u,%u,%u,%u,%u,%u", &v[2], &v[3], &v[4], &v[5], &v[0], &v[1]);
-	sess->port_addr = (struct sockaddr_in *)malloc(sizeof(struct sockaddr_in));
-	memset(sess->port_addr, 0, sizeof(struct sockaddr_in));
-	
-	sess->port_addr->sin_family = AF_INET;
-	
-	unsigned char *p = (unsigned char *)&(sess->port_addr->sin_port);
+	char extra;
+	int n = sscanf(sess->arg, "%u,%u,%u,%u,%u,%u%c",
+		&v[2], &v[3], &v[4], &v[5], &v[0], &v[1], &extra);
+	if (n != 6)
+	{
+		ftp_relply(sess, FTP_BADOPTS, "Illegal PORT command.");
+		return;
+	}
+	for (int i = 0; i < 6; ++i)
+	{
+		if (v[i] > 255)
+		{
+			ftp_relply(sess, FTP_BADOPTS, "Illegal PORT command.");
+			return;
+		}
+	}
+
+	struct sockaddr_in addr;
+	memset(&addr, 0, sizeof(addr));
+	addr.sin_family = AF_INET;
+	unsigned char *p = (unsigned char *)&addr.sin_port;
 	p[0] = v[0];
 	p[1] = v[1];
-	
-	p = (unsigned char *)&(sess->port_addr->sin_addr);
+	p = (unsigned char *)&addr.sin_addr;
 	p[0] = v[2];
 	p[1] = v[3];
 	p[2] = v[4];
 	p[3] = v[5];
-	
+
+	/* 防御 FTP bounce：数据连接只能回连控制连接的对端地址，且不能是特权端口 */
+	if (addr.sin_addr.s_addr != sess->peer_addr.s_addr || ntohs(addr.sin_port) < 1024)
+	{
+		ftp_relply(sess, FTP_BADCMD, "Illegal PORT command (address or port not allowed).");
+		return;
+	}
+
+	if (sess->port_addr == NULL)
+	{
+		sess->port_addr = (struct sockaddr_in *)malloc(sizeof(struct sockaddr_in));
+		if (sess->port_addr == NULL)
+		{
+			ftp_relply(sess, FTP_FILEFAIL, "Out of memory.");
+			return;
+		}
+	}
+	*sess->port_addr = addr;
+
 	ftp_relply(sess, FTP_PORTOK, "PORT command successful. Consider using PASV");
-	
 }
+
 static void  do_pasv(session_t *sess)
 {
-	char ip[16] = {0};
-	strcpy(ip, tunable_listen_address);
-	
-	/*监听套接字*/
-	/*
-	int fd = -1;
-	sckServer_init(ip, 0, &fd);
-	sess->pasv_listen_fd = fd;
-	
-	struct sockaddr_in addr;
-	socklen_t addrlen = sizeof(addr);
-	if (getsockname(fd, (struct sockaddr *)&addr, &addrlen) < 0)
+	if (!tunable_pasv_enable)
 	{
-		ERR_EXIT("getsockname");
+		ftp_relply(sess, FTP_COMMANDNOTIMPL, "PASV command is disabled.");
+		return;
 	}
-	*/
+
+	/*请求 nobody 进程创建监听套接字，返回端口*/
 	priv_sock_send_cmd(sess->child_fd, PRIV_SOCK_PASV_LISTEN);
-	unsigned short port = (int)priv_sock_get_int(sess->child_fd);
-	
-	//unsigned short port = ntohs(addr.sin_port);
-	
-	//格式化ip和 端口
-	unsigned int v[4];
-	sscanf(ip, "%u.%u.%u.%u", &v[0],&v[1],&v[2],&v[3]);
-	
-	char text[1024] = {0};
-	sprintf(text, "Entering Passive Mode (%u,%u,%u,%u,%u,%u).", v[0],v[1],v[2],v[3], port>>8, port&0xFF);
-	
+	unsigned short port = (unsigned short)priv_sock_get_int(sess->child_fd);
+	if (port == 0)
+	{
+		ftp_relply(sess, FTP_FILEFAIL, "Cannot open passive connection.");
+		return;
+	}
+
+	/* 应答中的 IP 取控制连接的本端地址，无需依赖 listen_address 配置 */
+	const unsigned char *a = (const unsigned char *)&sess->local_addr;
+	char text[128];
+	snprintf(text, sizeof(text), "Entering Passive Mode (%u,%u,%u,%u,%u,%u).",
+		a[0], a[1], a[2], a[3], port >> 8, port & 0xFF);
+
 	ftp_relply(sess, FTP_PASVOK, text);
 }
 static void  do_type(session_t *sess)
@@ -995,12 +1148,12 @@ static void  do_retr(session_t *sess)
 	
 	//向客户端响应 150  
 	//Opening BINARY mode data connection for /home/jhz/dump.rdb (18 bytes).
-	char text[1024] = {0};
+	char text[MAX_ARG + 128] = {0};
 	if (sess->is_ascii)
 	{
-		sprintf(text, "Opening ASCII mode data connection for %s (%lu bytes).", sess->arg, sbuf.st_size);
+		snprintf(text, sizeof(text), "Opening ASCII mode data connection for %s (%lu bytes).", sess->arg, sbuf.st_size);
 	}
-	sprintf(text, "Opening BINARY mode data connection for %s (%lu bytes).", sess->arg, sbuf.st_size);
+	snprintf(text, sizeof(text), "Opening BINARY mode data connection for %s (%lu bytes).", sess->arg, sbuf.st_size);
 	 
 	ftp_relply(sess, FTP_DATACONN, text);
 	
@@ -1110,7 +1263,7 @@ static void  do_rest(session_t *sess)
 	sess->restart_pos = str_tolonglong(sess->arg);
 	char text[1024] = {0};
 	
-	sprintf(text, "Restart position accepted (%lld).", sess->restart_pos);
+	snprintf(text, sizeof(text), "Restart position accepted (%lld).", sess->restart_pos);
 	ftp_relply(sess, FTP_RESTOK, text);//350
 }
 
@@ -1131,11 +1284,15 @@ static void  do_pwd(session_t *sess)
 	ftp_relply(sess, FTP_PWDOK, pw->pw_dir);
 	*/
 	/*实现2*/
-	char text[1024] ={0};
-	char dir[1024] = {0};
+	char text[PATH_MAX + 16] = {0};
+	char dir[PATH_MAX] = {0};
 	
-	getcwd(dir, 1024);
-	sprintf(text, "\"%s\"", dir);  //需要转义
+	if (getcwd(dir, sizeof(dir)) == NULL)
+	{
+		ftp_relply(sess, FTP_FILEFAIL, "Cannot get current directory.");
+		return;
+	}
+	snprintf(text, sizeof(text), "\"%s\"", dir);  //需要转义
 	
 	ftp_relply(sess, FTP_PWDOK, text);
 }
@@ -1149,27 +1306,24 @@ static void  do_mkd(session_t *sess)
 		ftp_relply(sess, FTP_FILEFAIL, "Create directory operation failed");//550
 		return;
 	}
-	char text[200] = {0};
+	char text[PATH_MAX + MAX_ARG + 32];
 	/*判断是否绝对路径*/
 	if (sess->arg[0] == '/')
 	{
-		sprintf(text, "\"%s\" created", sess->arg);
+		snprintf(text, sizeof(text), "\"%s\" created", sess->arg);
 	}
 	else
 	{
-		char dir[200] = {0};
-		getcwd(dir, sizeof(dir));
-		
-		if (dir[strlen(dir)-1] == '/')
+		char dir[PATH_MAX] = {0};
+		if (getcwd(dir, sizeof(dir)) == NULL)
 		{
-			sprintf(text, "\"%s%s\" created", dir, sess->arg);
+			dir[0] = '\0';
 		}
-		else
-		{
-			sprintf(text, "\"%s/%s\" created", dir, sess->arg);
-		}
+		size_t len = strlen(dir);
+		snprintf(text, sizeof(text), "\"%s%s%s\" created", dir,
+			(len > 0 && dir[len - 1] == '/') ? "" : "/", sess->arg);
 	}/*end else*/
-	ftp_relply(sess, FTP_MKDIROK, text);	
+	ftp_relply(sess, FTP_MKDIROK, text);
 }
 
 /*删除空目录*/
@@ -1300,46 +1454,48 @@ static void  do_size(session_t *sess)
 	}
 	
 	char text[1024] = {0};
-	sprintf(text, "%ld", buf.st_size);
+	snprintf(text, sizeof(text), "%ld", buf.st_size);
 	ftp_relply(sess, FTP_STATFILE_OK, text);
 }
 
 static void  do_stat(session_t *sess)
 {
-	if (sess->arg)
+	if (sess->arg[0] != '\0')
 	{
 		ftp_lrelply(sess, FTP_STATFILE_OK, "Status follows:");
 	
 		//发送信息
-		char buf[1024] = {0};
+		char buf[PATH_MAX * 2 + 256] = {0};
 		struct stat sbuf;
 		memset(&sbuf, 0, sizeof(sbuf));
 		
-		file_stat(sess->arg, buf, &sbuf);
+		file_stat(sess->arg, buf, sizeof(buf), &sbuf);
 		writen(sess->ctrl_fd, buf, strlen(buf));
 		
 		
 		ftp_relply(sess, FTP_STATFILE_OK, "End of status");
-	
+		return;
 	}
 	char text[1024] = {0};
 	
 	ftp_lrelply(sess, FTP_STATOK, "FTP server status:");
 	
 	//连接ip
-	char *ip = get_sock_addr(sess->ctrl_fd);
-	sprintf(text,
+	char peer[INET_ADDRSTRLEN] = {0};
+	inet_ntop(AF_INET, &sess->peer_addr, peer, sizeof(peer));
+	snprintf(text, sizeof(text),
 		"Connected to %s",
-		ip
+		peer
 		);
-	ftp_frelply(sess, text);	
+	ftp_frelply(sess, text);
 	
 	//登入用户
+	/* chroot 之后 /etc/passwd 不可见，getpwuid 可能返回 NULL */
 	struct passwd *pw = getpwuid(sess->uid);
 	memset(text, 0, sizeof(text));
-	sprintf(text,
+	snprintf(text, sizeof(text),
 		"Logged in as %s",
-		pw->pw_name
+		pw ? pw->pw_name : "(unknown)"
 		);
 	ftp_frelply(sess, text);
 	
@@ -1356,7 +1512,7 @@ static void  do_stat(session_t *sess)
 	if (sess->bw_download_rate_max >0)
 	{
 		memset(text, 0, sizeof(text));
-		sprintf(text,
+		snprintf(text, sizeof(text),
 			"session download limit in byte/s is %u",
 			sess->bw_download_rate_max
 			);
@@ -1365,7 +1521,7 @@ static void  do_stat(session_t *sess)
 	if (sess->bw_upload_rate_max > 0)
 	{
 		memset(text, 0, sizeof(text));
-		sprintf(text,
+		snprintf(text, sizeof(text),
 			"session upload limit in byte/s is %u",
 			sess->bw_upload_rate_max
 			);
@@ -1375,7 +1531,7 @@ static void  do_stat(session_t *sess)
 	if (tunable_idle_session_timeout > 0)
 	{
 		memset(text, 0, sizeof(text));
-		sprintf(text,
+		snprintf(text, sizeof(text),
 			"Session timeout in seconds is %u",
 			tunable_idle_session_timeout
 			);
@@ -1386,7 +1542,7 @@ static void  do_stat(session_t *sess)
 	ftp_frelply(sess, "Data connections will be plain text");
 	
 	memset(text, 0, sizeof(text));
-	sprintf(text,
+	snprintf(text, sizeof(text),
 		"At session startup, client count was %d",
 		sess->num_clients
 		);	
