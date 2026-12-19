@@ -43,6 +43,7 @@ set(CORE_SOURCES
   src/commsocket.c
   src/ftpproto.c
   src/hash.c
+  src/log.c
   src/parseconf.c
   src/privparent.c
   src/privsock.c

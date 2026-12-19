@@ -6,6 +6,7 @@
 #include <grp.h>
 #include <limits.h>
 #include <errno.h>
+#include <stdarg.h>
 
 #include "common.h"
 #include "ftpproto.h"
@@ -15,6 +16,7 @@
 #include "ftpcodes.h"
 #include "tunable.h"
 #include "privsock.h"
+#include "log.h"
 
 #define DATA_BUF_SIZE 65536
 
@@ -25,6 +27,7 @@ static void start_cmdio_alarm(void);
 static void start_data_alarm(void);
 
 static void check_abor(session_t *sess);
+static void log_session(session_t *sess, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 
 void ftp_relply(session_t *sess, int status, const char *text);
 static void ftp_lrelply(session_t *sess, int status, const char *text);
@@ -270,6 +273,7 @@ void handle_child(session_t *sess)
 		}
 		else if (ret == 0)
 		{
+			log_session(sess, "disconnected");
 			exit(EXIT_SUCCESS);
 		}
 
@@ -363,6 +367,20 @@ static int cmd_allowed_before_login(const char *cmd)
 		}
 	}
 	return 0;
+}
+
+/* 带"客户端地址 用户名"前缀的日志 */
+static void log_session(session_t *sess, const char *fmt, ...)
+{
+	char ip[INET_ADDRSTRLEN] = {0};
+	char msg[1536];
+	va_list ap;
+
+	inet_ntop(AF_INET, &sess->peer_addr, ip, sizeof(ip));
+	va_start(ap, fmt);
+	vsnprintf(msg, sizeof(msg), fmt, ap);
+	va_end(ap);
+	log_msg("%s %s: %s", ip, sess->username[0] ? sess->username : "-", msg);
 }
 
 /* 取单调时钟（秒 + 微秒） */
@@ -472,6 +490,7 @@ static void login_failed(session_t *sess)
 {
 	sess->has_user = 0;
 	sess->uid = (uid_t)-1;
+	log_session(sess, "login failed (%u)", sess->login_failures + 1);
 	sleep(1);
 	sess->login_failures++;
 	if (tunable_max_login_attempts > 0 && sess->login_failures >= tunable_max_login_attempts)
@@ -492,6 +511,9 @@ static void  do_user(session_t *sess)
 	}
 	/* 不论用户是否存在都回 331，避免被用来枚举用户名；不存在的用户在 PASS 时失败 */
 	struct passwd *pw = getpwnam(sess->arg);
+	size_t ulen = strnlen(sess->arg, sizeof(sess->username) - 1);	/* 仅用于日志，过长则截断 */
+	memcpy(sess->username, sess->arg, ulen);
+	sess->username[ulen] = '\0';
 	sess->uid = (pw != NULL) ? pw->pw_uid : (uid_t)-1;
 	sess->has_user = 1;
 	ftp_relply(sess, FTP_GIVEPWORD, "Please specify the password");
@@ -585,6 +607,7 @@ static void  do_pass(session_t *sess)
 	activate_sigurg(sess->ctrl_fd);
 
 	// 登入成功
+	log_session(sess, "login ok");
 	ftp_relply(sess, FTP_LOGINOK, "Login successful");
 }
 
@@ -871,6 +894,7 @@ static void upload_common(session_t *sess, int is_append)
 	ftp_relply(sess, FTP_DATACONN, "Ok to send data.");
 
 	char *buf = malloc(DATA_BUF_SIZE);
+	long long total = 0;
 	int flag = 0;	/* 0 成功, 1 网络读失败, 2 本地写失败 */
 	if (buf == NULL)
 	{
@@ -905,6 +929,7 @@ static void upload_common(session_t *sess, int is_append)
 			flag = 2;
 			break;
 		}
+		total += ret;
 		//限速
 		limit_rate(sess, ret, 1);
 	}
@@ -912,6 +937,8 @@ static void upload_common(session_t *sess, int is_append)
 
 	close(fd);
 	finish_transfer(sess);
+	log_session(sess, "%s %s %lld bytes %s", is_append ? "APPE" : "STOR", sess->arg, total,
+		sess->abor_received ? "aborted" : (flag == 0 ? "ok" : "failed"));
 
 	if (sess->abor_received)
 	{
@@ -1023,6 +1050,9 @@ static void  do_retr(session_t *sess)
 
 	close(fd);
 	finish_transfer(sess);
+	log_session(sess, "RETR %s %lld bytes %s", sess->arg,
+		(long long)(sbuf.st_size - offset > 0 ? sbuf.st_size - offset : 0) - bytes_to_send,
+		sess->abor_received ? "aborted" : (flag == 0 ? "ok" : "failed"));
 
 	if (sess->abor_received)
 	{
@@ -1092,6 +1122,7 @@ static void  do_cdup(session_t *sess)
 static void  do_quit(session_t *sess)
 {
 	//221应答
+	log_session(sess, "quit");
 	ftp_relply(sess, FTP_GOODBYE, "Goodbye.");
 	exit(EXIT_SUCCESS);
 }
@@ -1383,6 +1414,7 @@ static void  do_mkd(session_t *sess)
 		ftp_relply(sess, FTP_FILEFAIL, "Create directory operation failed.");//550
 		return;
 	}
+	log_session(sess, "MKD %s", sess->arg);
 	char text[PATH_MAX + MAX_ARG + 32];
 	/*判断是否绝对路径*/
 	if (sess->arg[0] == '/')
@@ -1411,6 +1443,7 @@ static void  do_rmd(session_t *sess)
 		ftp_relply(sess, FTP_FILEFAIL, "Remove directory operation failed."); //550
 		return;
 	}
+	log_session(sess, "RMD %s", sess->arg);
 	ftp_relply(sess, FTP_RMDIROK, "Remove directory operation successful.");//250
 }
 
@@ -1422,6 +1455,7 @@ static void  do_dele(session_t *sess)
 		ftp_relply(sess, FTP_FILEFAIL, "Delete operation failed."); //550
 		return;
 	}
+	log_session(sess, "DELE %s", sess->arg);
 	ftp_relply(sess, FTP_DELEOK, "Delete operation successful."); //250
 }
 
@@ -1454,6 +1488,10 @@ static void  do_rnto(session_t *sess)
 	}
 
 	int ret = rename(sess->rnfr_name, sess->arg);
+	if (ret == 0)
+	{
+		log_session(sess, "RENAME %s -> %s", sess->rnfr_name, sess->arg);
+	}
 	/* 不论成功与否，一次 RNFR 只对应一次 RNTO */
 	free(sess->rnfr_name);
 	sess->rnfr_name = NULL;

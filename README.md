@@ -12,6 +12,8 @@ Tinyftpd 是用 C 语言实现的简单、快速的 Linux FTP 服务器（仅 Li
 - 命令：USER PASS CWD CDUP PWD MKD RMD DELE RNFR RNTO SIZE MDTM TYPE STRU MODE
   PORT PASV EPRT EPSV LIST NLST RETR STOR APPE REST ABOR STAT SYST FEAT OPTS NOOP HELP QUIT
 - 断点续传（REST + RETR/STOR）、`LIST -a [path]`、带外 ABOR
+- 日志：连接、登录成功/失败、上传/下载（字节数与结果）、删除/改名等操作，文件名中的控制字符会被转义
+- `SIGTERM` / `SIGINT` 优雅退出（已建立的会话不受影响）
 - 单连接限速、总连接数 / 单 IP 连接数限制、控制连接 / 数据连接超时
 - 安全：未登录只允许少量命令；登录后彻底降权（`initgroups`+`setgid`+`setuid`）；
   可选 `chroot` 到用户家目录；禁止 root 登录、`deny_file` 黑名单；登录失败延迟并限次；
@@ -32,7 +34,7 @@ Tinyftpd 是用 C 语言实现的简单、快速的 Linux FTP 服务器（仅 Li
 | `src/privparent.c` `src/privsock.c` | 特权助手进程；父子进程间通信（含 fd 传递） |
 | `src/parseconf.c` `src/tunable.c` | 配置文件解析与配置变量 |
 | `src/sckutil.c` `src/commsocket.c` | socket / 文件锁 / 时间等系统调用封装 |
-| `src/str.c` `src/hash.c` | 字符串工具、哈希表 |
+| `src/str.c` `src/hash.c` `src/log.c` | 字符串工具、哈希表、日志 |
 
 ### 构建与运行
 依赖：Linux、gcc、CMake ≥ 3.13、libcrypt（Debian/Ubuntu: `apt install build-essential cmake libcrypt-dev`）。
@@ -77,6 +79,8 @@ tests/run.sh TestAuth         # 只跑某个端到端测试类
 | `max_login_attempts` | 3 | 单连接允许的登录失败次数，0 不限制 |
 | `chroot_local_user` | NO | 登录后 chroot 到家目录（强烈建议开启） |
 | `check_shell` | NO | 要求用户 shell 列在 `/etc/shells` |
+| `pasv_min_port` / `pasv_max_port` | 0 / 0 | 被动模式数据端口范围，须同时配置；0 表示由系统分配 |
+| `syslog_enable` | NO | 除 stderr 外同时写 syslog |
 | `deny_file` | /etc/ftpusers | 禁止登录的用户名列表（每行一个）；root 永远禁止登录 |
 
 ### LICENSE

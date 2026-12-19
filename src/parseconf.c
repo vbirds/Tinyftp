@@ -21,6 +21,7 @@ parseconf_bool_array[] =
 	{ "port_enable", &tunable_port_enable },
 	{ "chroot_local_user", &tunable_chroot_local_user },
 	{ "check_shell", &tunable_check_shell },
+	{ "syslog_enable", &tunable_syslog_enable },
 	{ NULL, NULL }
 };
 
@@ -43,6 +44,8 @@ parseconf_uint_array[] =
 	{ "upload_max_rate", &tunable_upload_max_rate },
 	{ "download_max_rate", &tunable_download_max_rate },
 	{ "max_login_attempts", &tunable_max_login_attempts },
+	{ "pasv_min_port", &tunable_pasv_min_port },
+	{ "pasv_max_port", &tunable_pasv_max_port },
 	{ NULL, NULL }
 };
 
@@ -201,4 +204,25 @@ void parseconf_load_setting(const char *setting)
 	}
 
 	conf_fatal("unknown setting", k);
+}
+
+void parseconf_validate(void)
+{
+	if (tunable_listen_port > 65535)
+	{
+		conf_fatal("port out of range", "listen_port");
+	}
+	if (tunable_pasv_min_port > 65535 || tunable_pasv_max_port > 65535)
+	{
+		conf_fatal("port out of range", "pasv_min_port/pasv_max_port");
+	}
+	if ((tunable_pasv_min_port == 0) != (tunable_pasv_max_port == 0)
+		|| tunable_pasv_min_port > tunable_pasv_max_port)
+	{
+		conf_fatal("pasv_min_port and pasv_max_port must both be set, with min <= max", "pasv_min_port/pasv_max_port");
+	}
+	if (tunable_local_umask > 0777)
+	{
+		conf_fatal("invalid umask", "local_umask");
+	}
 }

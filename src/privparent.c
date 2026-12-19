@@ -7,6 +7,7 @@
 #include <grp.h>
 #include <errno.h>
 #include <sys/prctl.h>
+#include <time.h>
 
 static void privop_pasv_get_data_sock(session_t *sess);
 static void privop_pasv_close(session_t *sess);
@@ -68,6 +69,7 @@ void handle_parent(session_t *sess)
 {
 	/*将父进程变成nobody进程*/
 	minimize_privilege();
+	srand((unsigned int)(getpid() ^ (unsigned int)time(NULL)));
 
 	char cmd;
 	while (1)
@@ -154,34 +156,69 @@ static void privop_pasv_close(session_t *sess)
 		sess->pasv_listen_fd = -1;
 	}
 }
+/* 在 ip:port 上创建监听套接字（port 为 0 时由系统分配），失败返回 -1 */
+static int pasv_bind(const char *ip, unsigned short port)
+{
+	int fd = socket(AF_INET, SOCK_STREAM, 0);
+	if (fd < 0)
+	{
+		return -1;
+	}
+	struct sockaddr_in addr;
+	memset(&addr, 0, sizeof(addr));
+	addr.sin_family = AF_INET;
+	addr.sin_port = htons(port);
+	int on = 1;
+	if (inet_pton(AF_INET, ip, &addr.sin_addr) != 1
+		|| setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on)) < 0
+		|| bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0
+		|| listen(fd, 1) < 0)
+	{
+		close(fd);
+		return -1;
+	}
+	return fd;
+}
+
 static void privop_pasv_listen(session_t *sess)
 {
-	/*监听套接字*/
-	/* 在控制连接所在的本地地址上监听，端口由系统分配 */
+	/* 在控制连接所在的本地地址上监听 */
 	char ip[INET_ADDRSTRLEN] = {0};
 	inet_ntop(AF_INET, &sess->local_addr, ip, sizeof(ip));
 
+	privop_pasv_close(sess);
+
 	int fd = -1;
-	if (sess->pasv_listen_fd != -1)
+	if (tunable_pasv_min_port == 0)
 	{
-		close(sess->pasv_listen_fd);
-		sess->pasv_listen_fd = -1;
+		fd = pasv_bind(ip, 0);		/* 端口由系统分配 */
 	}
-	if (sckServer_init(ip, 0, &fd) != Sck_Ok)
+	else
+	{
+		/* 在配置的端口范围内从随机位置开始依次尝试，避免所有会话争抢同一批低位端口 */
+		unsigned int span = tunable_pasv_max_port - tunable_pasv_min_port + 1;
+		unsigned int start = (unsigned int)rand() % span;
+		for (unsigned int i = 0; i < span && fd < 0; ++i)
+		{
+			fd = pasv_bind(ip, (unsigned short)(tunable_pasv_min_port + (start + i) % span));
+		}
+	}
+	if (fd < 0)
 	{
 		priv_sock_send_int(sess->parent_fd, 0);
 		return;
 	}
 	sess->pasv_listen_fd = fd;
-	
+
 	struct sockaddr_in addr;
 	socklen_t addrlen = sizeof(addr);
 	if (getsockname(fd, (struct sockaddr *)&addr, &addrlen) < 0)
 	{
-		ERR_EXIT("getsockname");
+		privop_pasv_close(sess);
+		priv_sock_send_int(sess->parent_fd, 0);
+		return;
 	}
-	unsigned short port = ntohs(addr.sin_port);
-	priv_sock_send_int(sess->parent_fd, port);
+	priv_sock_send_int(sess->parent_fd, ntohs(addr.sin_port));
 }
 static void privop_pasv_accept(session_t *sess)
 {

@@ -59,6 +59,11 @@ class Server:
     def alive(self):
         return self.proc.poll() is None
 
+    def log_text(self):
+        self.log.flush()
+        with open(os.path.join(self.dir, "log")) as f:
+            return f.read()
+
     def stop(self):
         if self.alive():
             self.proc.terminate()
@@ -111,6 +116,12 @@ class Raw:
             return False
 
     def close(self):
+        # makefile() holds its own reference to the socket: close both or the connection stays open
+        self.f.close()
+        try:
+            self.s.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
         self.s.close()
 
 
@@ -595,6 +606,109 @@ class TestLocking(Base):
         th.join()
         self.assertTrue(up.read().startswith("226"))
         up.close()
+
+
+class TestPasvRange(Base):
+    conf = {"pasv_min_port": 40100, "pasv_max_port": 40102}
+
+    def test_ports_stay_in_range_and_exhaust(self):
+        ports = set()
+        for _ in range(10):
+            c = Raw(self.srv)
+            c.login()
+            r = c.cmd("PASV")
+            nums = [int(x) for x in r[r.index("(") + 1:r.index(")")].split(",")]
+            ports.add(nums[4] * 256 + nums[5])
+            c.close()
+            time.sleep(0.1)
+        self.assertTrue(ports <= {40100, 40101, 40102}, ports)
+
+        held = []                      # three sessions hold all three ports
+        for _ in range(3):
+            c = Raw(self.srv)
+            c.login()
+            self.assertEqual(c.code("PASV"), 227)
+            held.append(c)
+        c = Raw(self.srv)
+        c.login()
+        self.assertEqual(c.code("PASV"), 550)       # range exhausted
+        self.assertEqual(c.code("EPSV"), 550)
+        held[0].close()                              # freeing one makes PASV work again
+        time.sleep(0.5)
+        self.assertEqual(c.code("PASV"), 227)
+        for h in held:
+            h.close()
+        c.close()
+
+
+class TestConfigValidation(unittest.TestCase):
+    def run_with(self, text):
+        d = tempfile.mkdtemp(prefix="tftp-conf-")
+        try:
+            path = os.path.join(d, "t.conf")
+            open(path, "w").write(text)
+            p = subprocess.run([BIN, "-c", path], capture_output=True, timeout=5, text=True)
+            return p.returncode, p.stderr
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+    def test_bad_configs_are_rejected(self):
+        for text in ("pasv_min_port=40000\n", "pasv_min_port=40010\npasv_max_port=40000\n",
+                     "listen_port=70000\n", "local_umask=0999\n", "bogus=1\n",
+                     "download_max_rate=99999999999\n", "max_clients=abc\n"):
+            rc, err = self.run_with(text)
+            self.assertNotEqual(rc, 0, text)
+            self.assertIn("tinyftpd", err, text)
+
+    def test_missing_config_file(self):
+        p = subprocess.run([BIN, "-c", "/nonexistent/x.conf"], capture_output=True, timeout=5, text=True)
+        self.assertNotEqual(p.returncode, 0)
+
+
+class TestLogging(Base):
+    def test_events_are_logged_and_sanitized(self):
+        f = ftp_login(self.srv)
+        f.storbinary("STOR logged.txt", io.BytesIO(b"12345"))
+        f.retrbinary("RETR logged.txt", lambda b: None)
+        f.mkd("logdir")
+        f.rmd("logdir")
+        f.rename("logged.txt", "logged2.txt")
+        f.delete("logged2.txt")
+        c = Raw(self.srv)
+        c.login()
+        c.cmd("MKD evil\x01name")           # control characters must not reach the log verbatim
+        c.cmd("RMD evil\x01name")
+        c.close()
+        bad = Raw(self.srv)
+        bad.cmd("USER " + USER)
+        bad.cmd("PASS the-wrong-password-xyz")
+        bad.close()
+        f.quit()
+        time.sleep(0.5)
+        log = self.srv.log_text()
+        self.assertIn("tinyftpd started: listening on 127.0.0.1:%d" % self.srv.port, log)
+        for needle in ("connect from 127.0.0.1", USER + ": login ok", "STOR logged.txt 5 bytes ok",
+                       "RETR logged.txt 5 bytes ok", "MKD logdir", "RMD logdir",
+                       "RENAME logged.txt -> logged2.txt", "DELE logged2.txt",
+                       USER + ": login failed (1)", "disconnected", "quit"):
+            self.assertIn(needle, log)
+        self.assertIn("MKD evil?name", log)
+        self.assertNotIn("\x01", log)
+        self.assertNotIn("the-wrong-password-xyz", log)
+        self.assertNotIn(PASSWD, log)
+
+
+class TestShutdown(unittest.TestCase):
+    def test_sigterm_stops_server_gracefully(self):
+        srv = Server()
+        c = Raw(srv)
+        c.login()
+        srv.proc.send_signal(signal.SIGTERM)
+        self.assertEqual(srv.proc.wait(5), 0)
+        self.assertIn("tinyftpd stopping", srv.log_text())
+        self.assertEqual(c.code("NOOP"), 200)        # established sessions are not killed
+        c.close()
+        srv.stop()
 
 
 class TestChroot(Base):

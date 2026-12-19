@@ -38,6 +38,7 @@ typedef struct session
 	int abor_received;
 	
 	//登录状态
+	char username[64];            /* 登录用的用户名（仅用于日志） */
 	int has_user;                 /* 已收到 USER */
 	int logged_in;                /* 已通过 PASS 认证 */
 	unsigned int login_failures;  /* 连续登录失败次数 */

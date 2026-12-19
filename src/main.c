@@ -7,41 +7,22 @@
 #include "ftpcodes.h"
 #include "common.h"
 #include "hash.h"
+#include "log.h"
 #include <getopt.h>
 
 #define DEFAULT_CONF_PATH   "/etc/tinyftpd.conf"
 #define LEGACY_CONF_PATH    "../tinyftpd.conf"
 
-static void paint_conf(void)
-{
-	printf("tunable_pasv_enable: %d\n", 			tunable_pasv_enable);
-	printf("tunable_port_enable: %d\n", 			tunable_port_enable);
-	printf("tunable_chroot_local_user: %d\n", 		tunable_chroot_local_user);
-	printf("tunable_check_shell: %d\n", 			tunable_check_shell);
-	printf("tunable_listen_port: %u\n", 			tunable_listen_port);
-	printf("tunable_max_clients: %u\n",			tunable_max_clients);
-	printf("tunable_max_per_ip:  %u\n", 			tunable_max_per_ip);
-	printf("tunable_accept_timeout: %u\n", 		tunable_accept_timeout);
-	printf("tunable_connect_timeout: %u\n", 		tunable_connect_timeout);
-	printf("tunable_idle_session_timeout: %u\n", 	tunable_idle_session_timeout);
-	printf("tunable_data_connection_timeout: %u\n",tunable_data_connection_timeout);
-	printf("tunable_local_umask: %o\n", 			tunable_local_umask);
-	printf("tunable_upload_max_rate: %u\n", 		tunable_upload_max_rate);
-	printf("tunable_download_max_rate: %u\n", 		tunable_download_max_rate);
-	printf("tunable_max_login_attempts: %u\n", 	tunable_max_login_attempts);
-	printf("tunable_deny_file: %s\n", 				tunable_deny_file);
-	printf("tunable_listen_address: %s\n", 		tunable_listen_address ? tunable_listen_address : "NULL");
-	fflush(stdout);
-}
-
 extern session_t *p_sess;
 static unsigned int s_children;
+static volatile sig_atomic_t s_stop;      /* 收到 SIGTERM / SIGINT */
 
 static hash_t *s_ip_count_hash;
 static hash_t *s_pid_ip_hash;  //pid与ip对应关系哈希表
 
 static void check_limits(session_t *sess);
 static void handle_sigchld(int sig);
+static void handle_stop(int sig);
 static unsigned int hash_func(unsigned int buckets, void *key);
 
 static unsigned int handle_ip_count(void *ip);
@@ -81,7 +62,8 @@ int main(int argc, char *argv[])
 	}
 
 	parseconf_load_file(conf_path);
-	paint_conf();
+	parseconf_validate();
+	log_open(tunable_syslog_enable);
 
 	session_t sess;
 	memset(&sess, 0, sizeof(sess));
@@ -105,6 +87,13 @@ int main(int argc, char *argv[])
 	/* 客户端提前断开时 write 返回 EPIPE，而不是让进程被 SIGPIPE 杀死 */
 	signal(SIGPIPE, SIG_IGN);
 	signal(SIGCHLD, handle_sigchld);
+	/* SIGTERM / SIGINT：停止接收新连接并退出（不加 SA_RESTART，让 accept 的 select 被打断） */
+	struct sigaction sa;
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_handler = handle_stop;
+	sigemptyset(&sa.sa_mask);
+	sigaction(SIGTERM, &sa, NULL);
+	sigaction(SIGINT, &sa, NULL);
 
 	int listenfd = -1;
 	int ret = sckServer_init(tunable_listen_address, tunable_listen_port, &listenfd);
@@ -114,14 +103,19 @@ int main(int argc, char *argv[])
 			tunable_listen_port, strerror(ret > 0 ? ret : errno));
 		exit(EXIT_FAILURE);
 	}
+	log_msg("tinyftpd started: listening on %s:%u (config %s)",
+		tunable_listen_address ? tunable_listen_address : "0.0.0.0", tunable_listen_port, conf_path);
+	/* 保证日志（stderr）此刻已落盘：启动完成的标志 */
+	fflush(NULL);
 
-	while (1)
+	while (!s_stop)
 	{
 		int connfd = -1;
 		struct sockaddr_in addr;
 		memset(&addr, 0, sizeof(addr));
 
-		ret = sckServer_accept(listenfd, &connfd, (void*)&addr, 0);
+		/* 每秒醒来一次检查 s_stop */
+		ret = sckServer_accept(listenfd, &connfd, (void*)&addr, 1);
 		if (ret != Sck_Ok)
 		{
 			/* EINTR（被 SIGCHLD 打断）等瞬时错误：继续接收；
@@ -169,6 +163,8 @@ int main(int argc, char *argv[])
 
 			//让session中的进程忽略handle_sigchld处理函数
 			signal(SIGCHLD, SIG_IGN);
+			signal(SIGTERM, SIG_DFL);
+			signal(SIGINT, SIG_DFL);
 			sigprocmask(SIG_SETMASK, &old, NULL);
 
 			check_limits(&sess);
@@ -180,9 +176,22 @@ int main(int argc, char *argv[])
 		hash_add_entry(s_pid_ip_hash, &pid, sizeof(pid), &ip, sizeof(unsigned int));
 		close(connfd);
 		sigprocmask(SIG_SETMASK, &old, NULL);
+		{
+			char ipstr[INET_ADDRSTRLEN] = {0};
+			inet_ntop(AF_INET, &addr.sin_addr, ipstr, sizeof(ipstr));
+			log_msg("connect from %s (clients=%u, from this ip=%u)", ipstr, s_children, sess.num_this_ip);
+		}
 	}
 
+	log_msg("tinyftpd stopping");
+	close(listenfd);
 	return 0;
+}
+
+static void handle_stop(int sig)
+{
+	(void)sig;
+	s_stop = 1;
 }
 
 static void check_limits(session_t *sess)
@@ -190,6 +199,7 @@ static void check_limits(session_t *sess)
 	if (tunable_max_clients > 0 && sess->num_clients > tunable_max_clients)
 	{
 		//421响应 FTP_TOO_MANY_USERS
+		log_msg("rejected connection: too many clients (%u)", sess->num_clients);
 		ftp_relply(sess, FTP_TOO_MANY_USERS, "There are too many connected users please try later");
 		exit(EXIT_FAILURE);
 	}
@@ -197,6 +207,11 @@ static void check_limits(session_t *sess)
 	if (tunable_max_per_ip >0 && sess->num_this_ip > tunable_max_per_ip)
 	{
 		//421响应 FTP_IP_LIMIT
+		{
+			char ipstr[INET_ADDRSTRLEN] = {0};
+			inet_ntop(AF_INET, &sess->peer_addr, ipstr, sizeof(ipstr));
+			log_msg("rejected connection from %s: too many connections from this address (%u)", ipstr, sess->num_this_ip);
+		}
 		ftp_relply(sess, FTP_IP_LIMIT, "There are too many connecter from your internal addr");
 		exit(EXIT_FAILURE);
 	}
