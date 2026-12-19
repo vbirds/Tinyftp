@@ -39,4 +39,4 @@ jobs:
     - name: End-to-end tests
       # the server must run as root (it logs users in and drops privileges), and the tests
       # create a throw-away system user
-      run: sudo env ASAN_OPTIONS=detect_leaks=0 python3 -W ignore tests/e2e.py build/tinyftpd
+      run: sudo env TINYFTP_E2E_ALLOW=1 ASAN_OPTIONS=detect_leaks=0 python3 -W ignore tests/e2e.py build/tinyftpd
