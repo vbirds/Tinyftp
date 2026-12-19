@@ -29,37 +29,21 @@ void str_split(const char *str, char *left, char *right, char limit)
 	}
 }
 
-int str_all_space(char *str)
+/* 判断字符串是否全为空白字符（不修改字符串） */
+int str_all_space(const char *str)
 {
-    if (NULL == str)
+    if (str == NULL)
     {
         return 1;
     }
-    int count = 0;
-    for (size_t i = 0; i < strlen(str); ++i)
+    for (; *str; ++str)
     {
-        if (!isspace(str))
+        if (!isspace((unsigned char)*str))
         {
-            str[count++] = str[i];
+            return 0;
         }
     }
-
-    str[count] = '\0';
-
-    return (count == 0) ? 1 : 0; 
-
-    /*
-	while (*str)
-	{
-		if (!isspace(*str))
-		{
-			return 0;
-		}
-		str++;
-	}
-    */
-
-	return 1;
+    return 1;
 }
 
 void str_upper(char *str)

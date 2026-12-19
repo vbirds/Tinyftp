@@ -6,7 +6,7 @@ void str_trim_crlf(char *str);
 /*提取键值对*/
 void str_split(const char *str, char *left, char *right, char limit);
 
-int str_all_space(char *str);
+int str_all_space(const char *str);
 
 void str_upper(char *str);
 
