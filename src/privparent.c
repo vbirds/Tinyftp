@@ -9,7 +9,7 @@
 #include <sys/prctl.h>
 
 static void privop_pasv_get_data_sock(session_t *sess);
-static void privop_pasv_active(session_t *sess);
+static void privop_pasv_close(session_t *sess);
 static void privop_pasv_listen(session_t *sess);
 static void privop_pasv_accept(session_t *sess);
 
@@ -79,8 +79,8 @@ void handle_parent(session_t *sess)
 		case PRIV_SOCK_GET_DATA_SOCK:
 			privop_pasv_get_data_sock(sess);
 			break;
-		case PRIV_SOCK_PASV_ACTIVE:
-			privop_pasv_active(sess);
+		case PRIV_SOCK_PASV_CLOSE:
+			privop_pasv_close(sess);
 			break;
 		case PRIV_SOCK_PASV_LISTEN:
 			privop_pasv_listen(sess);
@@ -123,7 +123,9 @@ static void privop_pasv_get_data_sock(session_t *sess)
 	
 	/*绑定20端口*/
 	//sckServer_init(tunable_listen_address, 20, &data_sockfd);
-	data_sockfd = tcp_client(tunable_listen_address, 20);
+	char local_ip[INET_ADDRSTRLEN] = {0};
+	inet_ntop(AF_INET, &sess->local_addr, local_ip, sizeof(local_ip));
+	data_sockfd = tcp_client(local_ip, 20);
 	
 	if (data_sockfd == -1)
 	{ 
@@ -144,19 +146,13 @@ static void privop_pasv_get_data_sock(session_t *sess)
 
 	close(data_sockfd);
 }
-static void privop_pasv_active(session_t *sess)
+static void privop_pasv_close(session_t *sess)
 {
-	int active;
 	if (sess->pasv_listen_fd != -1)
 	{
-		active = 1;
+		close(sess->pasv_listen_fd);
+		sess->pasv_listen_fd = -1;
 	}
-	else
-	{
-		active = 0;
-	}
-	
-	priv_sock_send_int(sess->parent_fd, active); 
 }
 static void privop_pasv_listen(session_t *sess)
 {
@@ -190,18 +186,21 @@ static void privop_pasv_listen(session_t *sess)
 static void privop_pasv_accept(session_t *sess)
 {
 	int connfd = -1;
-	int ret = sckServer_accept(sess->pasv_listen_fd, &connfd, NULL, tunable_accept_timeout);
-	
-	//关闭监听套接字
-	close(sess->pasv_listen_fd);
+	int ret = Sck_ErrParam;
+	if (sess->pasv_listen_fd != -1)
+	{
+		ret = sckServer_accept(sess->pasv_listen_fd, &connfd, NULL, tunable_accept_timeout);
+		//关闭监听套接字（一个监听套接字只服务一次传输）
+		privop_pasv_close(sess);
+	}
 	if (ret != Sck_Ok)
 	{
 		priv_sock_send_result(sess->parent_fd, PRIV_SOCK_RESULT_BAD);
 		return;
 	}
-	
+
 	priv_sock_send_result(sess->parent_fd, PRIV_SOCK_RESULT_OK);
 	priv_sock_send_fd(sess->parent_fd, connfd);
-	
+
 	close(connfd);
 }

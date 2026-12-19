@@ -5,7 +5,7 @@
 
 /*FTP服务进程向nobody进程请求的命令*/
 #define PRIV_SOCK_GET_DATA_SOCK		1
-#define PRIV_SOCK_PASV_ACTIVE		2
+#define PRIV_SOCK_PASV_CLOSE		2
 #define PRIV_SOCK_PASV_LISTEN		3
 #define PRIV_SOCK_PASV_ACCETP		4
 

@@ -80,8 +80,13 @@ class Raw:
 
     def read(self):
         line = self.f.readline().decode("latin1").rstrip("\r\n")
-        while len(line) >= 4 and line[3] == "-":     # multi-line reply
-            line = self.f.readline().decode("latin1").rstrip("\r\n")
+        if len(line) >= 4 and line[3] == "-":        # multi-line reply: read until "NNN <text>"
+            end = line[:3] + " "
+            while not line.startswith(end):
+                nxt = self.f.readline().decode("latin1").rstrip("\r\n")
+                if not nxt and not line:
+                    break
+                line = nxt
         return line
 
     def cmd(self, text):
@@ -275,6 +280,318 @@ class TestCommands(Base):
         c.s.sendall(("MKD " + "d" * 300 + "\r\n").encode())
         self.assertTrue(c.read()[:3] in ("257", "550"))
         c.close()
+
+
+def pasv_connect(c):
+    r = c.cmd("PASV")
+    assert r.startswith("227"), r
+    nums = [int(x) for x in r[r.index("(") + 1:r.index(")")].split(",")]
+    return socket.create_connection((".".join(map(str, nums[:4])), nums[4] * 256 + nums[5]), 5)
+
+
+def read_all(sock):
+    chunks = []
+    while True:
+        d = sock.recv(65536)
+        if not d:
+            return b"".join(chunks)
+        chunks.append(d)
+
+
+def user_file(name):
+    import pwd
+    return os.path.join(pwd.getpwnam(USER).pw_dir, name)
+
+
+def put_file(name, data, mode="w"):
+    """Create a file in the test user's home, owned by the test user."""
+    import pwd
+    path = user_file(name)
+    pw = pwd.getpwnam(USER)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, mode) as f:
+        f.write(data)
+    os.chown(path, pw.pw_uid, pw.pw_gid)
+    return path
+
+
+class TestTransfer(Base):
+    """File transfers in both passive and active mode."""
+    DATA = os.urandom(3 * 1024 * 1024 + 123)
+
+    def roundtrip(self, passive):
+        f = ftp_login(self.srv, passive)
+        name = "rt-%s.bin" % ("pasv" if passive else "port")
+        f.storbinary("STOR " + name, io.BytesIO(self.DATA))
+        self.assertEqual(f.size(name), len(self.DATA))
+        buf = io.BytesIO()
+        f.retrbinary("RETR " + name, buf.write)
+        self.assertEqual(buf.getvalue(), self.DATA)
+        f.delete(name)
+        f.quit()
+
+    def test_roundtrip_passive(self):
+        self.roundtrip(True)
+
+    def test_roundtrip_active(self):
+        self.roundtrip(False)
+
+    def test_download_resume(self):
+        f = ftp_login(self.srv)
+        f.storbinary("STOR resume.bin", io.BytesIO(self.DATA))
+        buf = io.BytesIO()
+        f.retrbinary("RETR resume.bin", buf.write, rest=1000)
+        self.assertEqual(buf.getvalue(), self.DATA[1000:])
+        buf = io.BytesIO()
+        f.retrbinary("RETR resume.bin", buf.write, rest=len(self.DATA) + 50)   # beyond EOF
+        self.assertEqual(buf.getvalue(), b"")
+        f.quit()
+
+    def test_upload_resume_and_append_and_overwrite(self):
+        f = ftp_login(self.srv)
+        f.storbinary("STOR part.bin", io.BytesIO(b"0123456789"))
+        f.storbinary("STOR part.bin", io.BytesIO(b"ABCDE"), rest=5)       # REST + STOR
+        self.assertEqual(open(user_file("part.bin"), "rb").read(), b"01234ABCDE")
+        f.storbinary("APPE part.bin", io.BytesIO(b"xyz"))                 # APPE
+        self.assertEqual(open(user_file("part.bin"), "rb").read(), b"01234ABCDExyz")
+        f.storbinary("STOR part.bin", io.BytesIO(b"new"))                 # truncates
+        self.assertEqual(open(user_file("part.bin"), "rb").read(), b"new")
+        f.quit()
+
+    def test_stor_without_data_connection_keeps_old_file(self):
+        c = Raw(self.srv)
+        c.login()
+        path = user_file("keep.txt")
+        put_file("keep.txt", "precious")
+        self.assertEqual(c.code("STOR keep.txt"), 425)
+        self.assertEqual(open(path).read(), "precious")
+        self.assertEqual(c.code("NOOP"), 200)
+        c.close()
+
+    def test_retr_errors_keep_session_usable(self):
+        c = Raw(self.srv)
+        c.login()
+        put_file("exists.txt", "data")
+        d = pasv_connect(c)
+        self.assertEqual(c.code("RETR no-such-file"), 550)
+        self.assertEqual(c.code("RETR /"), 550)                  # not a regular file
+        # the passive listener is still pending and can be used afterwards
+        self.assertEqual(c.code("RETR exists.txt"), 150)
+        self.assertEqual(read_all(d), b"data")
+        self.assertEqual(c.read()[:3], "226")
+        # PASV is single use: a second transfer needs a new PASV/PORT
+        self.assertEqual(c.code("RETR exists.txt"), 425)
+        for _ in range(3):
+            d = pasv_connect(c)
+            self.assertEqual(c.code("RETR exists.txt"), 150)
+            self.assertEqual(read_all(d), b"data")
+            self.assertEqual(c.read()[:3], "226")
+        c.close()
+
+    def test_pasv_then_port_uses_port(self):
+        f = ftp_login(self.srv, passive=False)
+        f.sendcmd("PASV")                 # leave a pending passive listener behind
+        f.storbinary("STOR mix.txt", io.BytesIO(b"abc"))   # ftplib sends PORT first
+        buf = io.BytesIO()
+        f.retrbinary("RETR mix.txt", buf.write)
+        self.assertEqual(buf.getvalue(), b"abc")
+        f.quit()
+
+    def test_list_variants(self):
+        f = ftp_login(self.srv)
+        home = os.path.dirname(user_file("x"))
+        put_file(".hidden", "h")
+        put_file("sub/inner.txt", "i")
+        names = f.nlst()
+        self.assertIn("sub", names)
+        self.assertNotIn(".hidden", names)
+        self.assertIn(".hidden", f.nlst("-a"))
+        self.assertEqual(f.nlst("sub"), ["inner.txt"])
+        lines = []
+        f.retrlines("LIST sub", lines.append)
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(lines[0].startswith("-rw") and lines[0].endswith("inner.txt"), lines[0])
+        lines = []
+        f.retrlines("LIST -la", lines.append)
+        self.assertTrue(any(l.endswith(" .hidden") for l in lines))
+        with self.assertRaises(ftplib.error_perm):
+            f.retrlines("LIST no-such-dir", lambda l: None)
+        f.quit()
+
+    def test_simple_commands(self):
+        c = Raw(self.srv)
+        c.login()
+        self.assertEqual(c.code("TYPE I"), 200)
+        self.assertEqual(c.code("TYPE A"), 200)
+        self.assertEqual(c.code("TYPE X"), 500)
+        self.assertEqual(c.code("STRU F"), 200)
+        self.assertEqual(c.code("STRU R"), 504)
+        self.assertEqual(c.code("MODE S"), 200)
+        self.assertEqual(c.code("MODE B"), 504)
+        self.assertEqual(c.code("SITE CHMOD 777 x"), 502)
+        self.assertEqual(c.code("REST abc"), 501)
+        self.assertEqual(c.code("REST -5"), 501)
+        self.assertEqual(c.code("REST 12"), 350)
+        self.assertEqual(c.code("OPTS UTF8 ON"), 200)
+        self.assertEqual(c.code("OPTS FOO"), 501)
+        self.assertEqual(c.code("RNTO x"), 503)
+        self.assertEqual(c.code("RNFR no-such"), 550)
+        self.assertEqual(c.code("XMKD xdir"), 257)
+        self.assertEqual(c.code("XRMD xdir"), 250)
+        put_file("m.txt", "x")
+        r = c.cmd("MDTM m.txt")
+        self.assertTrue(r.startswith("213 ") and len(r) == 18, r)
+        self.assertEqual(c.code("MDTM no-such"), 550)
+        self.assertEqual(c.code("PWD"), 257)
+        self.assertEqual(c.code("STAT"), 211)
+        self.assertEqual(c.code("STAT m.txt"), 213)
+        self.assertEqual(c.code("STAT no-such"), 550)
+        self.assertEqual(c.code("BOGUS"), 500)
+        c.close()
+
+    def test_feat_matches_implementation(self):
+        c = Raw(self.srv)
+        c.s.sendall(b"FEAT\r\n")
+        lines = []
+        while True:
+            l = c.f.readline().decode().rstrip("\r\n")
+            lines.append(l)
+            if l.startswith("211 "):
+                break
+        feats = {l.strip() for l in lines[1:-1]}
+        self.assertEqual(feats, {"EPRT", "EPSV", "PASV", "MDTM", "REST STREAM", "SIZE", "UTF8"})
+        c.close()
+
+    def test_epsv_and_eprt(self):
+        c = Raw(self.srv)
+        c.login()
+        put_file("e.txt", "ext")
+        r = c.cmd("EPSV")
+        self.assertTrue(r.startswith("229"), r)
+        port = int(r[r.index("(|||") + 4:r.index("|)")])
+        d = socket.create_connection((HOST, port), 5)
+        self.assertEqual(c.code("RETR e.txt"), 150)
+        self.assertEqual(read_all(d), b"ext")
+        self.assertEqual(c.read()[:3], "226")
+        self.assertEqual(c.code("EPSV 2"), 522)
+        # EPRT
+        ls = socket.socket()
+        ls.bind((HOST, 0))
+        ls.listen(1)
+        ls.settimeout(5)
+        self.assertEqual(c.code("EPRT |1|127.0.0.1|%d|" % ls.getsockname()[1]), 200)
+        self.assertEqual(c.code("RETR e.txt"), 150)
+        conn, _ = ls.accept()
+        self.assertEqual(read_all(conn), b"ext")
+        self.assertEqual(c.read()[:3], "226")
+        self.assertEqual(c.code("EPRT |2|::1|5000|"), 522)
+        self.assertEqual(c.code("EPRT |1|10.9.9.9|5000|"), 500)     # bounce
+        self.assertEqual(c.code("EPRT garbage"), 501)
+        c.close()
+
+
+class TestDisabledModes(Base):
+    conf = {"pasv_enable": "NO", "port_enable": "NO"}
+
+    def test_disabled(self):
+        c = Raw(self.srv)
+        c.login()
+        for cmd in ("PASV", "EPSV", "PORT 127,0,0,1,200,10", "EPRT |1|127.0.0.1|5000|"):
+            self.assertEqual(c.code(cmd), 502, cmd)
+        c.close()
+
+
+class TestRateLimit(Base):
+    conf = {"download_max_rate": 300000, "upload_max_rate": 300000}
+
+    def test_download_and_upload_are_throttled(self):
+        f = ftp_login(self.srv)
+        data = os.urandom(900000)
+        t = time.time()
+        f.storbinary("STOR slow.bin", io.BytesIO(data))
+        up = time.time() - t
+        t = time.time()
+        buf = io.BytesIO()
+        f.retrbinary("RETR slow.bin", buf.write)
+        down = time.time() - t
+        self.assertEqual(buf.getvalue(), data)
+        self.assertGreater(up, 2.0, "upload not throttled: %.2fs" % up)
+        self.assertGreater(down, 2.0, "download not throttled: %.2fs" % down)
+        self.assertLess(up, 8)
+        self.assertLess(down, 8)
+        f.quit()
+
+
+class TestAbort(Base):
+    conf = {"download_max_rate": 100000}
+
+    def test_abor_during_download(self):
+        c = Raw(self.srv, timeout=10)
+        c.login()
+        put_file("big.bin", os.urandom(3000000), "wb")
+        d = pasv_connect(c)
+        self.assertEqual(c.code("RETR big.bin"), 150)
+        got = d.recv(1000)
+        self.assertTrue(got)
+        c.s.send(b"ABOR\r\n", socket.MSG_OOB)
+        self.assertEqual(c.read()[:3], "426")
+        self.assertEqual(c.read()[:3], "226")
+        d.close()
+        self.assertEqual(c.code("NOOP"), 200)
+        c.close()
+
+
+class TestTimeouts(Base):
+    conf = {"idle_session_timeout": 2, "data_connection_timeout": 2}
+
+    def test_idle_timeout(self):
+        c = Raw(self.srv, timeout=10)
+        c.login()
+        self.assertTrue(c.read().startswith("421"))
+        self.assertTrue(c.closed())
+        c.close()
+
+    def test_data_timeout(self):
+        c = Raw(self.srv, timeout=15)
+        c.login()
+        d = pasv_connect(c)
+        self.assertEqual(c.code("STOR stall.bin"), 150)
+        d.send(b"some data")          # then stall: no more data, no close
+        t = time.time()
+        r = c.read()
+        self.assertTrue(r.startswith("421"), r)
+        self.assertLess(time.time() - t, 8)
+        d.close()
+        c.close()
+
+
+class TestLocking(Base):
+    conf = {"upload_max_rate": 100000}
+
+    def test_download_of_file_being_uploaded_is_refused(self):
+        import threading
+        up = Raw(self.srv, timeout=15)
+        up.login()
+        d = pasv_connect(up)
+        self.assertEqual(up.code("STOR locked.bin"), 150)
+
+        def feed():
+            try:
+                d.sendall(os.urandom(300000))
+                d.close()
+            except OSError:
+                pass
+        th = threading.Thread(target=feed)
+        th.start()
+        time.sleep(0.5)
+        other = Raw(self.srv)
+        other.login()
+        pasv_connect(other)
+        self.assertEqual(other.code("RETR locked.bin"), 550)
+        other.close()
+        th.join()
+        self.assertTrue(up.read().startswith("226"))
+        up.close()
 
 
 class TestChroot(Base):

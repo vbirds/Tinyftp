@@ -19,6 +19,7 @@ typedef struct session
 	int pasv_listen_fd;
 	int data_fd;
 	int data_process;  /*当前有没处于传输数据的状态*/
+	int pasv_pending;  /*已发出 PASV/EPSV，监听套接字在特权进程里等待连接*/
 	
 	//限速
 	unsigned int bw_upload_rate_max;
