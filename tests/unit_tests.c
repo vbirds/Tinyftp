@@ -178,7 +178,10 @@ static int load_in_child(const char *line)
 	pid_t pid = fork();
 	if (pid == 0)
 	{
-		freopen("/dev/null", "w", stderr);
+		if (freopen("/dev/null", "w", stderr) == NULL)
+		{
+			_exit(99);
+		}
 		parseconf_load_setting(line);
 		_exit(0);
 	}
