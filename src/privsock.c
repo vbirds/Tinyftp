@@ -156,7 +156,7 @@ void priv_sock_recv_buf(int fd, char *buf, unsigned int len)
 	}
 	
 	int ret = readn(fd, buf, recv_len);
-	if (ret != recv_len)
+	if (ret < 0 || (unsigned int)ret != recv_len)
 	{
 		fprintf(stderr, "priv_sock_recv_buf error\n");
 		exit(EXIT_FAILURE);			

@@ -1,0 +1,12 @@
+# build output
+build/
+cmake-build-*/
+bin/
+*.o
+*.a
+tinyftpd
+# editors / OS
+.vscode/
+.idea/
+.DS_Store
+__pycache__/

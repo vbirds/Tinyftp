@@ -43,7 +43,7 @@ int tcp_client(const char *address, unsigned short port)
 	sock = socket(PF_INET, SOCK_STREAM, 0);
 	if (sock < 0)
 	{
-		ERR_EXIT("tcp_client");
+		return -1;
 	}
 
 	if (port > 0)
@@ -52,23 +52,26 @@ int tcp_client(const char *address, unsigned short port)
 		memset(&localaddr, 0, sizeof(localaddr));
 		localaddr.sin_family = AF_INET;
 		localaddr.sin_port = htons(port);
-		inet_pton(AF_INET, address, &localaddr.sin_addr);		
-		
-		int on = 1;
-		int ret = setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
-		if (ret < 0)
+		if (address == NULL)
 		{
-			ret = errno;
-			ERR_EXIT("setsockopt");
+			localaddr.sin_addr.s_addr = htonl(INADDR_ANY);
 		}
-		ret = bind(sock, (struct sockaddr*) &localaddr, sizeof(localaddr));
-		if (ret < 0)
+		else if (inet_pton(AF_INET, address, &localaddr.sin_addr) != 1)
 		{
-			ret = errno;
-			ERR_EXIT("bind");
-		}		
+			close(sock);
+			return -1;
+		}
+
+		/* 失败返回 -1 由调用者处理：绑定 20 端口失败不应该让特权进程直接退出 */
+		int on = 1;
+		if (setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on)) < 0
+			|| bind(sock, (struct sockaddr*) &localaddr, sizeof(localaddr)) < 0)
+		{
+			close(sock);
+			return -1;
+		}
 	}
-	
+
 	return sock;
 }
 
@@ -222,9 +225,8 @@ int accept_timeout(int fd, struct sockaddr_in *addr, unsigned int wait_seconds)
 		ret = accept(fd, NULL, NULL);
 	if (ret == -1)
 	{
-		ret = errno;
-		printf("func accept() err:%d \n", ret);
-		return ret;
+		/* 失败统一返回 -1，errno 保持 accept 的错误码，避免与有效 fd 混淆 */
+		return -1;
 	}
 
 	return ret;
@@ -815,10 +817,10 @@ int lock_internal(int fd, int lock_type)
 	the_lock.l_start = 0;/*加锁偏移位置*/
 	the_lock.l_len = 0;
 	
-	/*防止信号中断*/
-	do  
+	/* 非阻塞加锁：文件被别的会话占用时立即失败，避免一个慢客户端拖住其它会话 */
+	do
 	{
-		ret = fcntl(fd, F_SETLKW, &the_lock);
+		ret = fcntl(fd, F_SETLK, &the_lock);
 	}
 	while (ret < 0 && errno == EINTR);
 	
@@ -885,7 +887,7 @@ void nano_sleep(double seconds)
 	{
 		ret = nanosleep(&ts, &ts);
 	}
-	while (ret == -1 && ret == EINTR);
+	while (ret == -1 && errno == EINTR);
 }
 
 //开启fd接收带外数据
@@ -910,4 +912,4 @@ void activate_sigurg(int fd)
 	{
 		ERR_EXIT("fcntl");
 	}
-}
+}
